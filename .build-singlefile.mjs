@@ -16,6 +16,13 @@ html = html.replace(
 );
 html = html.replace(m[0], () => `<script type="module">\n${js}\n</script>`);
 
+const guardTag = '<script src="./boot-guard.js"></script>';
+if (html.includes(guardTag)) {
+  const guard = fs.readFileSync(path.resolve('public/boot-guard.js'), 'utf8');
+  if (/<\/script|<!--/.test(guard)) throw new Error('boot guard contains HTML-breaking sequences');
+  html = html.replace(guardTag, () => `<script>\n${guard}\n</script>`);
+}
+
 const out = path.resolve('Blacksite.html');
 fs.writeFileSync(out, html);
 console.log('wrote', out, (html.length / 1024 / 1024).toFixed(2) + ' MB');

@@ -137,8 +137,12 @@ export function recommendQuality(): QualityPreset {
 }
 
 export function loadInitialSettings(): GameSettings {
-  const stored = localStorage.getItem(STORAGE_KEY);
   const s = loadSettings();
-  if (!stored) s.quality = recommendQuality();
+  try {
+    if (!localStorage.getItem(STORAGE_KEY)) s.quality = recommendQuality();
+  } catch {
+    /* storage can be blocked (private mode); fall back to a hardware hint */
+    s.quality = recommendQuality();
+  }
   return s;
 }

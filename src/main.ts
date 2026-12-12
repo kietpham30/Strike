@@ -80,8 +80,12 @@ button { font-family: inherit; color: inherit; background: none; border: none; c
 .loading-screen.done { opacity: 0; pointer-events: none; }
 .loading-mark { font-family: var(--font-display); font-size: 34px; letter-spacing: 0.42em; color: var(--text); padding-left: 0.42em; }
 .loading-bar { width: 240px; height: 2px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
-.loading-bar span { display: block; width: 40%; height: 100%; background: var(--mint); animation: load-slide 1.1s ease-in-out infinite; }
-.loading-screen p { font-family: var(--font-display); font-size: 10px; letter-spacing: 0.2em; color: var(--muted); text-transform: uppercase; }
+.loading-bar span { display: block; width: 40%; height: 100%; background: var(--mint); animation: load-slide 1.1s ease-in-out infinite; transition: width 0.25s ease; }
+.loading-screen p { font-family: var(--font-display); font-size: 10px; letter-spacing: 0.2em; color: var(--muted); text-transform: uppercase; max-width: 460px; line-height: 1.8; text-align: center; }
+.loading-screen.boot--error .loading-mark { color: var(--red); }
+.loading-screen.boot--error .loading-bar span { background: var(--red); animation: none; }
+.loading-screen.boot--error p { color: var(--red); }
+.boot-retry { margin-top: 4px; }
 @keyframes load-slide { 0% { transform: translateX(-120%); } 100% { transform: translateX(360%); } }
 
 /* ---------------- menu ---------------- */
@@ -1321,9 +1325,13 @@ function recommendQuality(): QualityPreset {
 
 
 function loadInitialSettings(): GameSettings {
-  const stored = localStorage.getItem(STORAGE_KEY);
   const s = loadSettings();
-  if (!stored) s.quality = recommendQuality();
+  try {
+    if (!localStorage.getItem(STORAGE_KEY)) s.quality = recommendQuality();
+  } catch {
+    /* storage can be blocked (private mode); fall back to a hardware hint */
+    s.quality = recommendQuality();
+  }
   return s;
 }
 
@@ -7346,16 +7354,47 @@ const supabaseAnonKey = (env.VITE_SUPABASE_ANON_KEY ?? '').trim();
 
 
 
+function isHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+
+
+/** Optional backend problems must never stop the offline game from booting. */
+let backendConfigError: string | null = null;
+
+
+if (supabaseUrl && supabaseAnonKey && !isHttpUrl(supabaseUrl)) {
+  backendConfigError = 'VITE_SUPABASE_URL is not a valid http(s) URL, so cloud features are disabled. Offline practice still works.';
+}
+
+
+
 /** The renderer only ever receives the anon key. Service-role keys stay on the server. */
-const backendEnabled = !!(supabaseUrl && supabaseAnonKey);
+let supabase: SupabaseClient | null = null;
 
 
-
-const supabase: SupabaseClient | null = backendEnabled
-  ? createClient(supabaseUrl, supabaseAnonKey, {
+if (supabaseUrl && supabaseAnonKey && !backendConfigError) {
+  try {
+    supabase = createClient(supabaseUrl, supabaseAnonKey, {
       auth: { persistSession: true, autoRefreshToken: true },
-    })
-  : null;
+    });
+  } catch (error) {
+    backendConfigError = 'Supabase could not be initialised, so cloud features are disabled. Offline practice still works.';
+    console.error('Blacksite: Supabase initialisation failed; continuing offline.', error);
+  }
+}
+
+
+if (backendConfigError) console.warn(`Blacksite: ${backendConfigError}`);
+
+
+const backendEnabled = supabase !== null;
 
 
 
@@ -7416,7 +7455,12 @@ interface AuthResult {
 
 
 function disabled(): AuthResult {
-  return { ok: false, message: 'Backend not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.' };
+  return {
+    ok: false,
+    message:
+      backendConfigError ??
+      'Backend not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.',
+  };
 }
 
 
@@ -8082,8 +8126,11 @@ class UIManager {
 
   private async refreshCloud(): Promise<void> {
     if (!backendEnabled) {
-      this.setAuthStatus('NOT CONFIGURED');
-      this.authNote('Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY, then apply supabase/migrations to enable cloud accounts.');
+      this.setAuthStatus(backendConfigError ? 'BACKEND MISCONFIGURED' : 'NOT CONFIGURED');
+      this.authNote(
+        backendConfigError ??
+          'Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY, then apply supabase/migrations to enable cloud accounts.',
+      );
       return;
     }
     try {
@@ -8960,7 +9007,7 @@ if (!canvas || !uiRoot) {
 
 
 
-const settings = loadInitialSettings();
+let settings: GameSettings = DEFAULT_SETTINGS;
 
 
 let game: Game | null = null;
@@ -9001,46 +9048,171 @@ function deploy(mode: GameMode, mapId: string, online?: OnlineOptions): void {
 
 
 
-const ui = new UIManager(uiRoot, settings, {
-  onDeploy: (mode: GameMode, mapId: string) => deploy(mode, mapId),
-  onRestart: () => {
-    if (onlineOptions) {
-      deploy('defusal', game?.mapId ?? onlineOptions.mapId, onlineOptions);
+let ui: UIManager;
+
+
+// ----------------------------------------------------------------------
+// boot: staged progress, timeouts and a visible failure state
+// ----------------------------------------------------------------------
+const bootText = loading?.querySelector<HTMLElement>('p') ?? null;
+const bootBar = loading?.querySelector<HTMLElement>('.loading-bar span') ?? null;
+let booted = false;
+
+const BOOT_TIMEOUT_MS = 15000;
+
+function setBootProgress(percent: number, label: string): void {
+  if (bootText) bootText.textContent = label;
+  if (bootBar) {
+    bootBar.style.animation = 'none';
+    bootBar.style.transform = 'none';
+    bootBar.style.width = `${Math.max(4, Math.min(100, percent))}%`;
+  }
+}
+
+function markBooted(): void {
+  booted = true;
+  (window as Window & { __blacksiteBooted?: boolean }).__blacksiteBooted = true;
+}
+
+function bootFailed(message: string, detail?: unknown): void {
+  window.clearTimeout(watchdog);
+  console.error('Blacksite: boot failed —', message, detail ?? '');
+  markBooted();
+  if (!loading) return;
+  loading.classList.add('boot--error');
+  if (bootText) bootText.textContent = message;
+  if (bootBar) {
+    bootBar.style.animation = 'none';
+    bootBar.style.transform = 'none';
+    bootBar.style.width = '100%';
+  }
+  if (loading.querySelector('.boot-retry')) return;
+  const retry = document.createElement('button');
+  retry.type = 'button';
+  retry.className = 'btn primary small boot-retry';
+  retry.textContent = 'Retry';
+  retry.addEventListener('click', () => window.location.reload());
+  loading.appendChild(retry);
+}
+
+function webglAvailable(): boolean {
+  try {
+    const probe = document.createElement('canvas');
+    const gl = probe.getContext('webgl2') ?? probe.getContext('webgl');
+    if (!gl) return false;
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T | null> {
+  return Promise.race([
+    promise.catch((error: unknown) => {
+      console.warn(`Blacksite: ${label} failed; continuing without cloud features.`, error);
+      return null;
+    }),
+    new Promise<null>((resolve) => {
+      window.setTimeout(() => {
+        console.warn(`Blacksite: ${label} timed out after ${ms} ms; continuing without cloud features.`);
+        resolve(null);
+      }, ms);
+    }),
+  ]);
+}
+
+async function restoreCloudSession(): Promise<void> {
+  if (!supabase) return;
+  await withTimeout(supabase.auth.getSession(), 2500, 'Cloud session restore');
+}
+
+async function boot(): Promise<void> {
+  try {
+    setBootProgress(12, 'LOADING SETTINGS');
+    try {
+      settings = loadInitialSettings();
+    } catch (error) {
+      console.warn('Blacksite: saved settings are unavailable; using defaults.', error);
+      settings = loadSettings();
+      settings.quality = recommendQuality();
+    }
+
+    setBootProgress(30, 'CHECKING RENDERER');
+    if (!webglAvailable()) {
+      bootFailed('WebGL is unavailable in this browser. Enable hardware acceleration or open the game in another browser.');
       return;
     }
-    deploy(game?.mode ?? 'defusal', game?.mapId ?? 'industrial');
-  },
-  onResume: () => game?.resume(),
-  onQuit: () => {
-    game?.dispose();
-    game = null;
-    onlineOptions = null;
-    ui.showMenu();
-    ui.refreshStatsPanels();
-  },
-  onSettingsChange: (s) => {
-    saveSettings(s);
-    game?.applySettings(s);
-  },
-  onBuy: (item: WeaponId | 'armor' | 'kit') => game?.purchaseItem(item),
-  onCloseBuy: () => game?.closeBuyMenu(),
-  onConnect: (rawUrl: string) => {
-    const target = parseServer(rawUrl);
-    const name = ui.currentCallsign;
-    settings.playerName = name;
-    saveSettings(settings);
-    ui.setOnlineStatus('CONNECTING · AUTHORITATIVE SERVER', 'connecting');
-    deploy('defusal', ui.currentMap, { url: target.url, name, mapId: ui.currentMap, code: target.code });
-  },
+
+    setBootProgress(50, 'BUILDING OPERATIONS MENU');
+    ui = new UIManager(uiRoot!, settings, {
+      onDeploy: (mode: GameMode, mapId: string) => deploy(mode, mapId),
+      onRestart: () => {
+        if (onlineOptions) {
+          deploy('defusal', game?.mapId ?? onlineOptions.mapId, onlineOptions);
+          return;
+        }
+        deploy(game?.mode ?? 'defusal', game?.mapId ?? 'industrial');
+      },
+      onResume: () => game?.resume(),
+      onQuit: () => {
+        game?.dispose();
+        game = null;
+        onlineOptions = null;
+        ui.showMenu();
+        ui.refreshStatsPanels();
+      },
+      onSettingsChange: (s) => {
+        saveSettings(s);
+        game?.applySettings(s);
+      },
+      onBuy: (item: WeaponId | 'armor' | 'kit') => game?.purchaseItem(item),
+      onCloseBuy: () => game?.closeBuyMenu(),
+      onConnect: (rawUrl: string) => {
+        const target = parseServer(rawUrl);
+        const name = ui.currentCallsign;
+        settings.playerName = name;
+        saveSettings(settings);
+        ui.setOnlineStatus('CONNECTING · AUTHORITATIVE SERVER', 'connecting');
+        deploy('defusal', ui.currentMap, { url: target.url, name, mapId: ui.currentMap, code: target.code });
+      },
+    });
+
+    setBootProgress(75, 'CHECKING ONLINE SERVICES');
+    await restoreCloudSession();
+
+    markBooted();
+    window.clearTimeout(watchdog);
+    setBootProgress(100, backendEnabled ? 'READY' : 'READY · OFFLINE PRACTICE');
+    loading?.classList.add('done');
+    window.setTimeout(() => loading?.remove(), 600);
+  } catch (error) {
+    bootFailed(
+      `Startup failed: ${error instanceof Error ? error.message : String(error)}. Check the browser console, then retry.`,
+      error,
+    );
+  }
+}
+
+const watchdog = window.setTimeout(() => {
+  if (booted) return;
+  bootFailed(
+    'Startup is taking too long. A required subsystem did not finish, so loading was stopped. Check the console, then retry.',
+  );
+}, BOOT_TIMEOUT_MS);
+
+window.addEventListener('error', (event) => {
+  if (booted) return;
+  bootFailed(`Startup error: ${event.message || 'unknown error'}. Check the console, then retry.`, event.error);
 });
 
+window.addEventListener('unhandledrejection', (event) => {
+  if (booted) return;
+  const reason = event.reason instanceof Error ? event.reason.message : String(event.reason ?? 'unknown error');
+  bootFailed(`Startup promise rejected: ${reason}. Check the console, then retry.`, event.reason);
+});
 
-
-// Hide the boot overlay even when the tab is backgrounded (rAF is throttled there).
-window.setTimeout(() => {
-  loading?.classList.add('done');
-  window.setTimeout(() => loading?.remove(), 600);
-}, 240);
+void boot();
 
 
 
