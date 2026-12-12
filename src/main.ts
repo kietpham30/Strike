@@ -7365,11 +7365,29 @@ function isHttpUrl(value: string): boolean {
 
 
 
+/** Accept a bare Supabase project reference as well as a full URL. */
+function normalizeSupabaseUrl(raw: string): string {
+  if (!raw || isHttpUrl(raw)) return raw;
+  const bare = raw.replace(/\/+$/, '');
+  let host = '';
+  if (/^[a-z0-9]{15,30}$/i.test(bare)) host = `${bare}.supabase.co`;
+  else if (/^[a-z0-9-]+\.supabase\.co$/i.test(bare)) host = bare;
+  const candidate = host ? `https://${host}` : '';
+  if (!candidate || !isHttpUrl(candidate)) return raw;
+  console.warn(`Blacksite: VITE_SUPABASE_URL was not a full URL; using ${candidate}`);
+  return candidate;
+}
+
+
+const resolvedSupabaseUrl = normalizeSupabaseUrl(supabaseUrl);
+
+
+
 /** Optional backend problems must never stop the offline game from booting. */
 let backendConfigError: string | null = null;
 
 
-if (supabaseUrl && supabaseAnonKey && !isHttpUrl(supabaseUrl)) {
+if (resolvedSupabaseUrl && supabaseAnonKey && !isHttpUrl(resolvedSupabaseUrl)) {
   backendConfigError = 'VITE_SUPABASE_URL is not a valid http(s) URL, so cloud features are disabled. Offline practice still works.';
 }
 
@@ -7379,9 +7397,9 @@ if (supabaseUrl && supabaseAnonKey && !isHttpUrl(supabaseUrl)) {
 let supabase: SupabaseClient | null = null;
 
 
-if (supabaseUrl && supabaseAnonKey && !backendConfigError) {
+if (resolvedSupabaseUrl && supabaseAnonKey && !backendConfigError) {
   try {
-    supabase = createClient(supabaseUrl, supabaseAnonKey, {
+    supabase = createClient(resolvedSupabaseUrl, supabaseAnonKey, {
       auth: { persistSession: true, autoRefreshToken: true },
     });
   } catch (error) {
@@ -9107,26 +9125,6 @@ function webglAvailable(): boolean {
   }
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T | null> {
-  return Promise.race([
-    promise.catch((error: unknown) => {
-      console.warn(`Blacksite: ${label} failed; continuing without cloud features.`, error);
-      return null;
-    }),
-    new Promise<null>((resolve) => {
-      window.setTimeout(() => {
-        console.warn(`Blacksite: ${label} timed out after ${ms} ms; continuing without cloud features.`);
-        resolve(null);
-      }, ms);
-    }),
-  ]);
-}
-
-async function restoreCloudSession(): Promise<void> {
-  if (!supabase) return;
-  await withTimeout(supabase.auth.getSession(), 2500, 'Cloud session restore');
-}
-
 async function boot(): Promise<void> {
   try {
     setBootProgress(12, 'LOADING SETTINGS');
@@ -9178,8 +9176,9 @@ async function boot(): Promise<void> {
       },
     });
 
-    setBootProgress(75, 'CHECKING ONLINE SERVICES');
-    await restoreCloudSession();
+    // Cloud is optional: the menu must not wait for it. The profile panel
+    // restores the session lazily and reports failures inside the panel.
+    setBootProgress(75, 'FINALISING');
 
     markBooted();
     window.clearTimeout(watchdog);
