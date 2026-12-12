@@ -39,3 +39,18 @@ grant select, insert, update on public.friends to authenticated;
 -- Public leaderboard is a security_invoker view over profiles + player_stats.
 grant select on public.leaderboard to anon, authenticated;
 grant execute on function public.apply_match_stats(boolean, integer, integer, integer, integer, integer) to authenticated;
+
+-- service_role keeps full access for server-side tooling and admin scripts.
+grant select, insert, update, delete on
+  public.profiles,
+  public.player_stats,
+  public.matches,
+  public.inventory_items,
+  public.player_inventory,
+  public.achievements,
+  public.player_achievements,
+  public.player_preferences,
+  public.friends
+to service_role;
+grant usage, select on all sequences in schema public to service_role;
+grant execute on function public.apply_match_stats(boolean, integer, integer, integer, integer, integer) to service_role;
