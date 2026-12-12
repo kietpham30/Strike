@@ -1,0 +1,24 @@
+services:
+  # Authoritative WebSocket game server (Node process, supports ws + /health).
+  - type: web
+    name: blacksite-server
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm ci --include=dev
+    startCommand: npm run server
+    healthCheckPath: /health
+
+  # Static client (Vite build -> dist). Env vars are baked in at build time.
+  - type: web
+    name: blacksite-web
+    runtime: static
+    buildCommand: npm ci && npm run build
+    staticPublishPath: dist
+    envVars:
+      - key: VITE_GAME_SERVER_URL
+        sync: false
+      - key: VITE_SUPABASE_URL
+        sync: false
+      - key: VITE_SUPABASE_ANON_KEY
+        sync: false
