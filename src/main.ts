@@ -7468,6 +7468,8 @@ interface AuthResult {
   ok: boolean;
   message: string;
   user?: User;
+  signedIn?: boolean;
+  pendingConfirmation?: boolean;
 }
 
 
@@ -7494,8 +7496,20 @@ async function currentUser(): Promise<User | null> {
 async function signInWithEmail(email: string, password: string): Promise<AuthResult> {
   if (!supabase) return disabled();
   const { data, error } = await supabase.auth.signInWithPassword({ email, password });
-  if (error) return { ok: false, message: error.message };
-  return { ok: true, message: 'Signed in', user: data.user ?? undefined };
+  if (error) {
+    const reason = error.message.toLowerCase();
+    if (reason.includes('email not confirmed')) {
+      return {
+        ok: false,
+        message: 'This account still needs email confirmation. Open the link Supabase sent you, then sign in again.',
+      };
+    }
+    if (reason.includes('invalid login credentials')) {
+      return { ok: false, message: 'Email or password is incorrect.' };
+    }
+    return { ok: false, message: error.message };
+  }
+  return { ok: true, message: 'Signed in', user: data.user ?? undefined, signedIn: true };
 }
 
 
@@ -7507,8 +7521,30 @@ async function signUpWithEmail(email: string, password: string, callsign: string
     password,
     options: { data: { callsign } },
   });
-  if (error) return { ok: false, message: error.message };
-  return { ok: true, message: 'Account created. Check your inbox to confirm the address.', user: data.user ?? undefined };
+  if (error) {
+    const reason = error.message.toLowerCase();
+    if (reason.includes('already registered') || reason.includes('already exists')) {
+      return { ok: false, message: 'That email already has an account. Use Sign in instead.' };
+    }
+    return { ok: false, message: error.message };
+  }
+  if (data.session) {
+    return {
+      ok: true,
+      message: 'Account created and signed in.',
+      user: data.user ?? undefined,
+      signedIn: true,
+    };
+  }
+  if (data.user && (data.user.identities?.length ?? 0) === 0) {
+    return { ok: false, message: 'That email already has an account. Use Sign in instead.' };
+  }
+  return {
+    ok: true,
+    message: 'Account created. Open the confirmation link Supabase emailed you, then sign in.',
+    user: data.user ?? undefined,
+    pendingConfirmation: true,
+  };
 }
 
 
@@ -7554,6 +7590,46 @@ async function fetchStats(userId: string): Promise<CareerStats | null> {
   };
 }
 
+
+
+function sanitizeCallsign(raw: string, userId: string): string {
+  const cleaned = raw
+    .replace(/[^a-zA-Z0-9 _-]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 16);
+  return cleaned.length >= 2 ? cleaned : `OPERATIVE-${userId.slice(0, 6)}`;
+}
+
+
+/**
+ * The signup trigger normally creates the profile and stats rows. If a project
+ * has the tables but not the trigger, create the missing rows from the client
+ * (RLS allows self-insert) so a fresh account is still usable.
+ */
+async function ensureProfile(user: User): Promise<Profile | null> {
+  if (!supabase) return null;
+  const existing = await fetchProfile(user.id);
+  if (existing) return existing;
+
+  const meta = (user.user_metadata ?? {}) as { callsign?: string };
+  const base = sanitizeCallsign(meta.callsign ?? user.email?.split('@')[0] ?? '', user.id);
+  let { error } = await supabase.from('profiles').insert({ id: user.id, callsign: base });
+  if (error && (error as { code?: string }).code === '23505') {
+    const suffix = `${base.slice(0, 11)}-${user.id.slice(0, 4)}`;
+    ({ error } = await supabase.from('profiles').insert({ id: user.id, callsign: suffix }));
+  }
+  if (error) {
+    console.warn('Blacksite: cloud profile could not be created.', error.message);
+    return null;
+  }
+
+  const { error: statsError } = await supabase.from('player_stats').insert({ user_id: user.id });
+  if (statsError && (statsError as { code?: string }).code !== '23505') {
+    console.warn('Blacksite: career stats row could not be created.', statsError.message);
+  }
+  return fetchProfile(user.id);
+}
 
 
 /** Records a finished match for the signed-in player and folds it into career stats. */
@@ -8158,13 +8234,24 @@ class UIManager {
         this.authNote('Sign in to sync career stats, inventory and match history across devices.');
         return;
       }
-      const [profile, stats] = await Promise.all([fetchProfile(user.id), fetchStats(user.id)]);
+      const [initialProfile, initialStats] = await Promise.all([
+        fetchProfile(user.id),
+        fetchStats(user.id),
+      ]);
+      const profile = initialProfile ?? (await ensureProfile(user));
+      const stats = initialStats ?? (profile ? await fetchStats(user.id) : null);
       this.setAuthStatus(profile?.callsign ?? 'SIGNED IN', true);
-      this.authNote(
-        stats
-          ? `Cloud record: ${stats.matches} matches · ${stats.wins} wins · ${stats.kills} eliminations · ${stats.bestKills} best.`
-          : `Signed in as ${user.email ?? 'operative'}. Cloud record is initialising.`,
-      );
+      if (!profile) {
+        this.authNote(
+          `Signed in as ${user.email ?? 'operative'}, but the cloud profile could not be loaded. Run the Supabase migrations (or check the table grants) to enable cloud saves.`,
+        );
+      } else {
+        this.authNote(
+          stats
+            ? `Cloud record: ${stats.matches} matches · ${stats.wins} wins · ${stats.kills} eliminations · ${stats.bestKills} best.`
+            : `Signed in as ${user.email ?? 'operative'}. Cloud record is initialising.`,
+        );
+      }
     } catch {
       this.setAuthStatus('BACKEND OFFLINE');
       this.authNote('Could not reach Supabase. Local progress is unaffected.');
@@ -8204,9 +8291,18 @@ class UIManager {
     this.setAuthStatus('CREATING ACCOUNT…');
     try {
       const result = await signUpWithEmail(email, password, callsign);
-      this.setAuthStatus(result.ok ? 'ACCOUNT CREATED' : 'SIGN-UP FAILED', result.ok);
-      this.authNote(result.message);
-      if (result.ok) this.refreshLeaderboard();
+      if (result.ok) {
+        const pending = result.pendingConfirmation === true;
+        this.setAuthStatus(pending ? 'CONFIRM YOUR EMAIL' : 'SIGNED IN', result.signedIn === true);
+        this.authNote(result.message);
+        if (result.signedIn) {
+          void this.refreshCloud();
+          this.refreshLeaderboard();
+        }
+      } else {
+        this.setAuthStatus('SIGN-UP FAILED');
+        this.authNote(result.message);
+      }
     } catch {
       this.setAuthStatus('SIGN-UP FAILED');
       this.authNote('Network error while contacting Supabase.');
@@ -8257,7 +8353,8 @@ class UIManager {
         </table>
         <p class="tip">Shared Supabase leaderboard, ordered by K/D.</p>`;
     } catch {
-      /* keep the local fallback */
+      const tip = this.q('#leaderboard .tip');
+      if (tip) tip.textContent = 'Shared leaderboard unavailable right now. Sign-in and local progress still work.';
     }
   }
 
