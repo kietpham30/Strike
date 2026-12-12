@@ -160,3 +160,4 @@ vite.config.ts.timestamp-*
 .DS_Store
 .backup/
 .qoder-merge.mjs
+.supabase-token
